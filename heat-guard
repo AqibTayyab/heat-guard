@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""heat-guard: CPU heat and fan alerts for Linux Mint.
+
+Commands:
+  heat-guard status            show temperatures, fans, and the busiest programs
+  heat-guard watch             run in the foreground and send alerts
+  heat-guard install           run in the background at every login (systemd user service)
+  heat-guard uninstall         remove the background service
+  heat-guard test              send a test notification
+
+Options (status/watch/install): --warn 80 --hot 90 --interval 5
+No root needed. Reads /sys only. Never changes fan speed or any system setting.
+"""
+import argparse, glob, os, subprocess, sys, time
+
+WARN_DEFAULT, HOT_DEFAULT, INTERVAL_DEFAULT = 80, 90, 5
+HYSTERESIS = 5          # must cool this many degrees below a level to leave it
+REPEAT_HOT_SECONDS = 120  # repeat the "hot" alert at most this often
+SERVICE_NAME = "heat-guard.service"
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def cpu_temps():
+    """Return list of (label, celsius) for CPU-related sensors."""
+    found = []
+    for hw in glob.glob("/sys/class/hwmon/hwmon*"):
+        name = read(hw + "/name") or "?"
+        if name not in ("coretemp", "k10temp", "zenpower", "cpu_thermal"):
+            continue
+        for inp in sorted(glob.glob(hw + "/temp*_input")):
+            raw = read(inp)
+            if not raw or not raw.lstrip("-").isdigit():
+                continue
+            label = read(inp.replace("_input", "_label")) or os.path.basename(inp)
+            found.append((f"{name}: {label}", int(raw) / 1000.0))
+    if not found:  # fallback: thermal zones
+        for z in glob.glob("/sys/class/thermal/thermal_zone*"):
+            t, raw = read(z + "/type") or "zone", read(z + "/temp")
+            if t in ("x86_pkg_temp", "cpu-thermal", "acpitz") and raw and raw.lstrip("-").isdigit():
+                found.append((f"thermal: {t}", int(raw) / 1000.0))
+    return found
+
+
+def cpu_peak(temps):
+    return max((t for _, t in temps), default=None)
+
+
+def fans():
+    out = []
+    for hw in glob.glob("/sys/class/hwmon/hwmon*"):
+        name = read(hw + "/name") or "?"
+        for inp in sorted(glob.glob(hw + "/fan*_input")):
+            raw = read(inp)
+            if raw and raw.isdigit():
+                label = read(inp.replace("_input", "_label")) or os.path.basename(inp)
+                out.append((f"{name}: {label}", int(raw)))
+    return out
+
+
+def busiest(n=3, sample=1.0):
+    """Top n programs by CPU use over a short sample window."""
+    def snap():
+        d = {}
+        for p in glob.glob("/proc/[0-9]*/stat"):
+            try:
+                s = open(p).read()
+                comm = s[s.index("(") + 1:s.rindex(")")]
+                f = s[s.rindex(")") + 2:].split()
+                d[p] = (comm, int(f[11]) + int(f[12]))
+            except (OSError, ValueError, IndexError):
+                pass
+        return d
+    a = snap()
+    time.sleep(sample)
+    b = snap()
+    hz = os.sysconf("SC_CLK_TCK")
+    usage = {}
+    for p, (comm, t1) in b.items():
+        if p in a:
+            pct = (t1 - a[p][1]) / hz / sample * 100
+            usage[comm] = usage.get(comm, 0) + pct
+    top = sorted(usage.items(), key=lambda x: -x[1])[:n]
+    return [(c, p) for c, p in top if p >= 1]
+
+
+def notify(title, body, urgency="normal"):
+    try:
+        subprocess.run(["notify-send", "-u", urgency, "-i", "dialog-warning",
+                        "-a", "Heat Guard", title, body], check=False, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        print(f"[notify-send unavailable] {title}: {body}", flush=True)
+
+
+def describe_busy(top):
+    return ", ".join(f"{c} {p:.0f}%" for c, p in top) if top else "no single heavy program"
+
+
+def cmd_status(a):
+    temps = cpu_temps()
+    if not temps:
+        print("No CPU temperature sensor found in /sys. Try: sudo apt install lm-sensors && sudo sensors-detect")
+        return 1
+    peak = cpu_peak(temps)
+    level = "HOT" if peak >= a.hot else "WARM" if peak >= a.warn else "OK"
+    print(f"CPU peak temperature: {peak:.0f} C   [{level}]  (warn at {a.warn}, hot at {a.hot})")
+    for label, t in temps:
+        print(f"  {label:34s} {t:5.1f} C")
+    fl = fans()
+    if fl:
+        print("Fans:")
+        for label, rpm in fl:
+            print(f"  {label:34s} {rpm} RPM")
+        if all(r == 0 for _, r in fl) and peak >= a.warn:
+            print("  WARNING: temperature is high and every fan reads 0 RPM.")
+    else:
+        print("Fans: this laptop does not report fan speed to Linux (no fan sensor in /sys).")
+        print("  Optional: 'sudo modprobe dell-smm-hwmon' works on many Dell models; if it errors, skip it.")
+    print("Busiest programs right now: " + describe_busy(busiest()))
+    return 0
+
+
+def cmd_watch(a):
+    level, last_hot = "ok", 0.0
+    print(f"heat-guard watching: warn {a.warn} C, hot {a.hot} C, every {a.interval}s", flush=True)
+    while True:
+        peak = cpu_peak(cpu_temps())
+        if peak is None:
+            print("No CPU temperature sensor found; exiting.", flush=True)
+            return 1
+        new = level
+        if peak >= a.hot:
+            new = "hot"
+        elif peak >= a.warn and level != "hot":
+            new = "warn"
+        elif level == "hot" and peak < a.hot - HYSTERESIS:
+            new = "warn" if peak >= a.warn else "ok"
+        elif level == "warn" and peak < a.warn - HYSTERESIS:
+            new = "ok"
+        now = time.time()
+        if new != level or (new == "hot" and now - last_hot >= REPEAT_HOT_SECONDS):
+            fl = fans()
+            fan_txt = f" Fan: {max(r for _, r in fl)} RPM." if fl else ""
+            if new == "hot":
+                notify(f"CPU is hot: {peak:.0f} C",
+                       f"Busiest: {describe_busy(busiest())}.{fan_txt} Close heavy programs, "
+                       "check vents, and put the laptop on a hard surface.", "critical")
+                last_hot = now
+            elif new == "warn":
+                notify(f"CPU is getting warm: {peak:.0f} C",
+                       f"Busiest: {describe_busy(busiest())}.{fan_txt}")
+            elif level != "ok":
+                notify("CPU temperature back to normal", f"Now {peak:.0f} C.")
+            print(f"{time.strftime('%H:%M:%S')} {level} -> {new} at {peak:.0f} C", flush=True)
+            level = new
+        time.sleep(a.interval)
+
+
+def unit_path():
+    return os.path.expanduser(f"~/.config/systemd/user/{SERVICE_NAME}")
+
+
+def cmd_install(a):
+    exe = os.path.abspath(sys.argv[0])
+    os.makedirs(os.path.dirname(unit_path()), exist_ok=True)
+    with open(unit_path(), "w") as f:
+        f.write(f"""[Unit]
+Description=Heat Guard CPU temperature alerts
+
+[Service]
+ExecStart={exe} watch --warn {a.warn} --hot {a.hot} --interval {a.interval}
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+""")
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    r = subprocess.run(["systemctl", "--user", "enable", "--now", SERVICE_NAME])
+    print("Installed and started." if r.returncode == 0 else "Could not start the service; run 'heat-guard watch' to see why.")
+    print("Check it with: systemctl --user status heat-guard.service")
+    return r.returncode
+
+
+def cmd_uninstall(a):
+    subprocess.run(["systemctl", "--user", "disable", "--now", SERVICE_NAME], check=False)
+    if os.path.exists(unit_path()):
+        os.remove(unit_path())
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    print("Removed.")
+    return 0
+
+
+def cmd_test(a):
+    notify("Heat Guard test", "If you can see this, alerts will reach you.")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(description="CPU heat and fan alerts")
+    p.add_argument("command", choices=["status", "watch", "install", "uninstall", "test"])
+    p.add_argument("--warn", type=int, default=WARN_DEFAULT)
+    p.add_argument("--hot", type=int, default=HOT_DEFAULT)
+    p.add_argument("--interval", type=int, default=INTERVAL_DEFAULT)
+    a = p.parse_args()
+    if a.warn >= a.hot:
+        p.error("--warn must be lower than --hot")
+    if a.interval < 1:
+        p.error("--interval must be at least 1")
+    try:
+        sys.exit({"status": cmd_status, "watch": cmd_watch, "install": cmd_install,
+                  "uninstall": cmd_uninstall, "test": cmd_test}[a.command](a))
+    except KeyboardInterrupt:
+        sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
